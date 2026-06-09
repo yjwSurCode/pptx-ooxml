@@ -548,6 +548,18 @@ Dev pages at `http://127.0.0.1:5173`:
 | `/test/pages/e2e-compare.html`  | Side-by-side PDF vs HTML with SSIM scores |
 | `/test/pages/export.html`       | Model JSON tree viewer                    |
 
+### Docker E2E API Server
+
+Run only the Python E2E API in Docker, while Vite runs on the host:
+
+```bash
+docker compose -f docker-compose.e2e.yml up --build
+```
+
+In another terminal, run `pnpm dev`, then open
+`http://localhost:5173/test/pages/export.html`. The FastAPI service is available directly
+at `http://localhost:8080`.
+
 ## Documentation
 
 | Doc                                       | Content                                                                |

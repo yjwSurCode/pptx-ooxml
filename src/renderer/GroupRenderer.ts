@@ -250,6 +250,9 @@ export function renderGroup(
       }
 
       const el = renderNode(childNode, childCtx);
+      // Tag with the shape id so the animation controller can target shapes
+      // nested inside groups (only top-level shapes are tagged in SlideRenderer).
+      if (childNode.id) el.dataset.shapeId = childNode.id;
       wrapper.appendChild(el);
     } catch {
       // Per-child error handling — create error placeholder

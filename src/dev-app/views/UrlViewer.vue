@@ -6,7 +6,7 @@
       <a href="/test/pages/index.html">Basic Preview</a>
       <a href="/test/pages/render-slide.html">Single Slide</a>
       <a href="/test/pages/export.html">Model Export</a>
-      <RouterLink to="/url-viewer" class="active">URL Viewer</RouterLink>
+      <RouterLink to="/pptx-viewer" class="active">URL Viewer</RouterLink>
     </nav>
 
     <div class="header hidden-ui"><h1>URL Viewer</h1></div>
@@ -53,6 +53,7 @@
               <div class="progress-bar" :style="{ width: status.percent + '%' }"></div>
             </div>
             <span class="progress-label">{{ status.label }}</span>
+            <span v-if="status.detail" class="progress-detail">{{ status.detail }}</span>
           </div>
         </div>
       </div>
@@ -76,7 +77,8 @@ const URL_VIEWER_ZIP_LIMITS = {
   skipOversizedMedia: true,
 };
 
-const ENABLE_ANIMATIONS = true;
+//!
+const ENABLE_ANIMATIONS = false;
 const DB_NAME = 'pptx-url-cache';
 const STORE = 'files';
 
@@ -90,7 +92,7 @@ type CacheEntry = {
 type Status =
   | { kind: 'empty' }
   | { kind: 'loading'; message: string }
-  | { kind: 'progress'; phase: string; label: string; percent: number };
+  | { kind: 'progress'; phase: string; label: string; percent: number; detail?: string };
 
 const route = useRoute();
 const router = useRouter();
@@ -191,6 +193,22 @@ async function deleteCached(url: string) {
 const fmt = (bytes: number) =>
   bytes < 1048576 ? `${(bytes / 1024).toFixed(0)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 
+const fmtSpeed = (bytesPerSecond: number) => {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '';
+  return bytesPerSecond < 1048576
+    ? `${(bytesPerSecond / 1024).toFixed(0)} KB/s`
+    : `${(bytesPerSecond / 1048576).toFixed(1)} MB/s`;
+};
+
+const fmtEta = (seconds: number) => {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 1) return '不到 1 秒';
+  if (seconds < 60) return `${Math.round(seconds)} 秒`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.round(seconds % 60);
+  return `${m} 分 ${s} 秒`;
+};
+
 function ago(timestamp: number) {
   const seconds = Math.floor((Date.now() - timestamp) / 1000);
   if (seconds < 60) return 'just now';
@@ -287,10 +305,100 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
-async function fetchWithProgress(
+// Tuning for parallel chunked download.
+const PARALLEL_CONNECTIONS = 12; // simultaneous range requests
+const PARALLEL_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB per range (smaller = better load balancing)
+const PARALLEL_MIN_BYTES = 16 * 1024 * 1024; // only parallelize files larger than this
+const PARALLEL_CHUNK_RETRIES = 2; // per-chunk retry attempts
+
+type RangeSupport = { supported: boolean; total: number };
+
+// Probe whether the server honors HTTP Range requests, and learn the total size.
+//
+// CORS caveat: cross-origin JS can only read Content-Range when the server lists
+// it in Access-Control-Expose-Headers (qiniu does NOT). So we cannot rely on
+// Content-Range. Instead:
+//   - total size  -> HEAD's Content-Length (a CORS-safelisted, always-readable header)
+//   - range support -> a 206 status to a tiny ranged GET (status is always readable)
+async function probeRangeSupport(url: string): Promise<RangeSupport> {
+  let total = 0;
+  try {
+    const head = await fetch(url, { method: 'HEAD' });
+    total = Number(head.headers.get('content-length')) || 0;
+  } catch {
+    // HEAD may be blocked; fall through and try to learn size from the ranged GET.
+  }
+
+  const controller = new AbortController();
+  try {
+    const res = await fetch(url, {
+      headers: { Range: 'bytes=0-0' },
+      signal: controller.signal,
+    });
+    const supported = res.status === 206;
+    if (!total) {
+      const contentRange = res.headers.get('content-range');
+      total = contentRange ? Number(contentRange.split('/')[1]) || 0 : 0;
+    }
+    controller.abort();
+    return { supported, total };
+  } catch {
+    controller.abort();
+    return { supported: false, total };
+  }
+}
+
+async function fetchRange(url: string, start: number, end: number): Promise<Uint8Array> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= PARALLEL_CHUNK_RETRIES; attempt++) {
+    try {
+      const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+      if (res.status !== 206 && res.status !== 200) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      return new Uint8Array(await res.arrayBuffer());
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Range fetch failed');
+}
+
+// Download the file as N parallel range requests pulled from a shared queue by a
+// pool of workers, then assemble into one contiguous buffer.
+async function fetchParallel(
+  url: string,
+  total: number,
+  onProgress: (received: number, total: number) => void,
+): Promise<ArrayBuffer> {
+  const out = new Uint8Array(total);
+  const ranges: Array<[number, number]> = [];
+  for (let start = 0; start < total; start += PARALLEL_CHUNK_SIZE) {
+    ranges.push([start, Math.min(start + PARALLEL_CHUNK_SIZE, total) - 1]);
+  }
+
+  let received = 0;
+  let next = 0;
+  const worker = async () => {
+    while (next < ranges.length) {
+      const [start, end] = ranges[next++];
+      const chunk = await fetchRange(url, start, end);
+      out.set(chunk, start);
+      received += chunk.length;
+      onProgress(received, total);
+    }
+  };
+
+  const poolSize = Math.min(PARALLEL_CONNECTIONS, ranges.length);
+  await Promise.all(Array.from({ length: poolSize }, worker));
+  return out.buffer;
+}
+
+// Single-connection streaming download (fallback when Range is unsupported).
+async function fetchStreaming(
   url: string,
   onProgress: (received: number, total: number) => void,
-) {
+): Promise<ArrayBuffer> {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
   if (!response.body) throw new Error('ReadableStream is not available for this response');
@@ -317,6 +425,38 @@ async function fetchWithProgress(
   return out.buffer;
 }
 
+async function fetchWithProgress(
+  url: string,
+  onProgress: (received: number, total: number) => void,
+) {
+  const probe = await probeRangeSupport(url);
+  const t0 = performance.now();
+  let path: 'parallel' | 'streaming' = 'streaming';
+  let result: ArrayBuffer;
+
+  if (probe.supported && probe.total >= PARALLEL_MIN_BYTES) {
+    try {
+      path = 'parallel';
+      result = await fetchParallel(url, probe.total, onProgress);
+    } catch (error) {
+      console.warn('[download] parallel failed, falling back to streaming:', error);
+      path = 'streaming';
+      result = await fetchStreaming(url, onProgress);
+    }
+  } else {
+    result = await fetchStreaming(url, onProgress);
+  }
+
+  const seconds = (performance.now() - t0) / 1000;
+  const mb = result.byteLength / 1048576;
+  console.warn(
+    `[download] path=${path} rangeSupported=${probe.supported} ` +
+      `connections=${path === 'parallel' ? PARALLEL_CONNECTIONS : 1} ` +
+      `size=${mb.toFixed(1)}MB time=${seconds.toFixed(1)}s avg=${(mb / seconds).toFixed(2)}MB/s`,
+  );
+  return result;
+}
+
 async function loadUrl(url: string, forceRefresh = false) {
   if (!url || !containerEl.value) return;
   errorMessage.value = '';
@@ -339,13 +479,31 @@ async function loadUrl(url: string, forceRefresh = false) {
 
   if (!buffer) {
     status.value = { kind: 'progress', phase: 'Downloading...', label: '0 KB', percent: 0 };
+    const startTime = performance.now();
+    let lastTime = startTime;
+    let lastReceived = 0;
+    let smoothedSpeed = 0; // bytes/s, exponential moving average
     try {
       buffer = await fetchWithProgress(url, (received, total) => {
+        const now = performance.now();
+        const dt = (now - lastTime) / 1000;
+        // Sample speed at most ~5x/sec so the EMA stays stable.
+        if (dt >= 0.2) {
+          const instant = (received - lastReceived) / dt;
+          smoothedSpeed = smoothedSpeed === 0 ? instant : smoothedSpeed * 0.7 + instant * 0.3;
+          lastTime = now;
+          lastReceived = received;
+        }
+        const speedLabel = fmtSpeed(smoothedSpeed);
+        const etaLabel =
+          total && smoothedSpeed > 0 ? fmtEta((total - received) / smoothedSpeed) : '';
+        const detail = [speedLabel, etaLabel && `剩余 ${etaLabel}`].filter(Boolean).join('  ·  ');
         status.value = {
           kind: 'progress',
           phase: 'Downloading...',
           label: total ? `${fmt(received)} / ${fmt(total)}` : fmt(received),
           percent: total ? Math.min(100, (received / total) * 100) : 0,
+          detail,
         };
       });
       status.value = { kind: 'progress', phase: 'Saving to cache...', label: '100%', percent: 100 };
@@ -389,7 +547,7 @@ async function loadUrl(url: string, forceRefresh = false) {
     viewer.value.on('slidechange', syncViewerState);
     syncViewerState();
     await fitSlideToStage();
-    await router.replace({ path: '/url-viewer', query: { ...route.query, url } });
+    await router.replace({ path: '/pptx-viewer', query: { ...route.query, url } });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     errorMessage.value = `Render failed: ${message}`;
@@ -586,19 +744,23 @@ onBeforeUnmount(() => {
 
 .nav-arrow {
   position: absolute;
-  top: 0;
-  bottom: 0;
+  top: 50%;
   z-index: 10;
   display: flex;
   align-items: center;
   justify-content: center;
   width: 56px;
+  height: 96px;
   border: none;
-  border-radius: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
   font-size: 24px;
   cursor: pointer;
+  outline: none;
+  box-shadow: none;
+  -webkit-tap-highlight-color: transparent;
+  transform: translateY(-50%);
   transition:
     color 0.15s,
     background 0.15s;
@@ -606,7 +768,15 @@ onBeforeUnmount(() => {
 
 .nav-arrow:hover:not(:disabled) {
   color: #e8e8f0;
-  background: rgba(255, 255, 255, 0.05);
+  background: transparent;
+}
+
+.nav-arrow:active,
+.nav-arrow:focus,
+.nav-arrow:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: transparent;
 }
 
 .nav-arrow:disabled {
@@ -702,6 +872,13 @@ onBeforeUnmount(() => {
 .progress-label {
   color: var(--text-muted);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-detail {
+  color: var(--text-muted);
+  font-size: 11px;
+  opacity: 0.75;
   font-variant-numeric: tabular-nums;
 }
 </style>

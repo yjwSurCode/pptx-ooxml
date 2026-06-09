@@ -104,12 +104,35 @@ function findTargetShapeId(cTn: SafeXmlNode): string | undefined {
   return spTgt.attr('spid') ?? undefined;
 }
 
-/** Resolve the effect duration from the `cTn` or its first timed child behavior. */
+/**
+ * Resolve the effect's visible duration.
+ *
+ * PowerPoint wraps each build effect as a `<p:set>` (a 1ms visibility toggle
+ * that always appears first) followed by the real `<p:animEffect>`/`<p:anim*>`
+ * behavior carrying the actual `dur`. Naively grabbing the first descendant
+ * `dur` therefore yields 1ms and every effect "pops" instantly. We instead
+ * skip the `<p:set>` helper subtree and take the longest remaining duration.
+ */
 function findDuration(cTn: SafeXmlNode): number {
   const own = cTn.attr('dur');
-  if (own !== undefined) return parseTime(own, 500);
-  const timed = findDescendant(cTn, (n) => n.attr('dur') !== undefined);
-  return parseTime(timed?.attr('dur'), 500);
+  if (own !== undefined && own !== 'indefinite') return parseTime(own, 500);
+
+  let best: number | undefined;
+  const visit = (node: SafeXmlNode, depth: number): void => {
+    if (depth > MAX_WALK_DEPTH) return;
+    for (const child of node.allChildren()) {
+      // The visibility `<p:set>` helper always carries dur="1"; ignore it.
+      if (child.localName === 'set') continue;
+      const dur = child.attr('dur');
+      if (dur !== undefined && dur !== 'indefinite') {
+        const v = Number(dur);
+        if (Number.isFinite(v) && v >= 0) best = best === undefined ? v : Math.max(best, v);
+      }
+      visit(child, depth + 1);
+    }
+  };
+  visit(cTn, 0);
+  return best ?? 500;
 }
 
 /** Resolve the start delay from the effect's first `cond@delay`. */

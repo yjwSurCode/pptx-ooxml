@@ -123,6 +123,31 @@ describe('parseAnimations', () => {
     expect(fx.filter).toBe('wipe(up)');
   });
 
+  it('uses the animEffect duration, not the 1ms visibility <p:set> helper', () => {
+    // Real PowerPoint wraps each entrance as a 1ms visibility set followed by
+    // the actual animEffect. The parser must ignore the set's dur="1".
+    const withSet = `
+      <p:par><p:cTn id="100" presetID="3" presetClass="entr" presetSubtype="10" nodeType="clickEffect" fill="hold">
+        <p:stCondLst><p:cond delay="0"/></p:stCondLst>
+        <p:childTnLst>
+          <p:set>
+            <p:cBhvr>
+              <p:cTn id="98" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn>
+              <p:tgtEl><p:spTgt spid="5"/></p:tgtEl>
+              <p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst>
+            </p:cBhvr>
+            <p:to><p:strVal val="visible"/></p:to>
+          </p:set>
+          <p:animEffect transition="in" filter="blinds(horizontal)">
+            <p:cBhvr><p:cTn id="99" dur="500"/><p:tgtEl><p:spTgt spid="5"/></p:tgtEl></p:cBhvr>
+          </p:animEffect>
+        </p:childTnLst>
+      </p:cTn></p:par>`;
+    const fx = parseAnimations(slideWith(mainSeq(click(withSet))))!.groups[0].effects[0];
+    expect(fx.shapeId).toBe('5');
+    expect(fx.duration).toBe(500);
+  });
+
   it('skips effects without a resolvable target shape', () => {
     const noTarget = `
       <p:par><p:cTn id="100" presetClass="entr" presetID="2" nodeType="clickEffect">

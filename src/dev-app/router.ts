@@ -6,11 +6,11 @@ const router = createRouter({
   routes: [
     {
       path: '/',
-      redirect: '/url-viewer',
+      redirect: '/pptx-viewer',
     },
     {
-      path: '/url-viewer',
-      name: 'url-viewer',
+      path: '/pptx-viewer',
+      name: 'pptx-viewer',
       component: UrlViewer,
     },
   ],

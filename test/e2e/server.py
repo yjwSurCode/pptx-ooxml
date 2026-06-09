@@ -13,6 +13,7 @@ Usage:
 import asyncio
 import io
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,8 +67,8 @@ from test_visual import build_slide_to_pdf_mapping  # noqa: E402
 # Config
 # ---------------------------------------------------------------------------
 
-PYTHON_SERVER_PORT = 8080
-VITE_SERVER_URL = "http://localhost:5173"
+PYTHON_SERVER_PORT = int(os.environ.get("PYTHON_SERVER_PORT", "8080"))
+VITE_SERVER_URL = os.environ.get("VITE_SERVER_URL", "http://localhost:5173")
 VISUAL_EVAL_THRESHOLDS = {
     "ssim": 0.95,
     "color_hist_corr": 0.80,
@@ -758,6 +759,6 @@ if __name__ == "__main__":
         "server:app",
         host="0.0.0.0",
         port=PYTHON_SERVER_PORT,
-        reload=True,
+        reload=os.environ.get("E2E_RELOAD", "1") != "0",
         reload_dirs=[str(E2E_DIR)],
     )

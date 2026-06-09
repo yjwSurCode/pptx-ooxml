@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PPTX URL Viewer</title>
+    <link rel="stylesheet" href="./styles/common.css" />
+    <style>
+      /* ── URL bar ── */
+      .url-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 16px;
+        background: var(--bg-surface);
+        border-bottom: 1px solid var(--border);
+      }
+      .url-bar input {
+        flex: 1; min-width: 0;
+        padding: 8px 12px;
+        border: 1px solid var(--border); border-radius: 8px;
+        background: var(--bg-raised); color: #e8e8f0;
+        font-size: 13px; font-family: inherit;
+      }
+      .url-bar input:focus { outline: none; border-color: var(--accent); }
+      .url-bar button {
+        padding: 8px 18px; border: none; border-radius: 8px;
+        background: var(--accent); color: #fff;
+        font-size: 13px; font-weight: 600; cursor: pointer;
+        white-space: nowrap; transition: opacity 0.15s;
+      }
+      .url-bar button:hover:not(:disabled) { opacity: 0.85; }
+      .url-bar button:disabled { opacity: 0.45; cursor: not-allowed; }
+      .url-bar button.ghost {
+        background: transparent;
+        border: 1px solid var(--border); color: var(--text-muted);
+        padding: 7px 12px; font-size: 15px;
+      }
+      .url-bar button.ghost:hover:not(:disabled) {
+        border-color: var(--accent); color: var(--accent); opacity: 1;
+      }
+      .cache-badge {
+        display: none; align-items: center; gap: 5px;
+        padding: 4px 10px; border-radius: 20px;
+        font-size: 11px; font-weight: 600; white-space: nowrap;
+        background: rgba(52,211,153,.12); border: 1px solid rgba(52,211,153,.35);
+        color: #34d399; cursor: default;
+      }
+      .cache-badge.visible { display: flex; }
+      .cache-dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+      }
+
+      /* ── Slide stage: full viewport; arrows/counter overlay without affecting layout ── */
+      #stage {
+        position: relative;
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        user-select: none;
+        touch-action: pan-y;
+        background-color: #ffd2b7;
+        background-image:
+          radial-gradient(circle at 18% 18%, rgba(255,255,255,.55) 0 46px, transparent 47px),
+          radial-gradient(circle at 82% 16%, rgba(255,247,184,.75) 0 62px, transparent 63px),
+          radial-gradient(circle at 78% 82%, rgba(98,210,190,.45) 0 120px, transparent 121px),
+          radial-gradient(circle at 12% 78%, rgba(255,139,132,.42) 0 130px, transparent 131px),
+          linear-gradient(135deg, #9fe7ff 0%, #ffd7b8 42%, #ffe59a 100%);
+        background-size: cover;
+      }
+
+      /* Slide owns the whole stage; navigation overlays should not reserve space. */
+      #pptx-container {
+        width: 100%;
+        height: 100%;
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        box-sizing: border-box;
+        overflow: hidden;
+        background: transparent;
+      }
+
+      /* ── Nav arrows: absolute overlay, never participates in slide layout ── */
+      .nav-arrow {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        z-index: 10;
+        width: 56px;
+        display: flex; align-items: center; justify-content: center;
+        background: transparent;
+        border: none;
+        color: var(--text-muted); font-size: 24px;
+        cursor: pointer;
+        transition: color 0.15s, background 0.15s;
+        border-radius: 0;
+      }
+      .nav-arrow:hover:not(:disabled) { color: #e8e8f0; background: rgba(255,255,255,.05); }
+      .nav-arrow:disabled { opacity: 0.2; cursor: not-allowed; }
+      #btn-prev { left: 0; }
+      #btn-next { right: 0; }
+
+      /* ── Slide counter: absolute overlay, no bottom row black band ── */
+      #slide-counter {
+        position: absolute;
+        left: 50%;
+        bottom: 10px;
+        z-index: 10;
+        transform: translateX(-50%);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        font-size: 12px; font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-muted);
+      }
+
+      /* ── Loading / empty states ── */
+      .loading-state {
+        display: flex; flex-direction: column; align-items: center;
+        justify-content: center; min-height: 260px;
+        gap: 16px; color: var(--text-muted);
+      }
+      .spinner {
+        width: 36px; height: 36px;
+        border: 3px solid var(--border); border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .progress-wrap { width: 260px; display: flex; flex-direction: column; gap: 6px; align-items: center; }
+      .progress-track { width: 100%; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+      .progress-bar { height: 100%; background: var(--accent); border-radius: 2px; transition: width .1s linear; width: 0%; }
+      .progress-label { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+      .empty-state {
+        display: flex; flex-direction: column; align-items: center;
+        justify-content: center; min-height: 260px;
+        gap: 8px; color: var(--text-muted);
+      }
+    </style>
+  </head>
+  <body>
+    <!-- TODO: 暂时隐藏 nav、header 和 url-bar，后续集成到 Docker 服务时再统一处理 UI -->
+    <nav class="nav-bar" style="display:none">
+      <span class="nav-label">Pages</span>
+      <a href="/test/pages/e2e-compare.html">E2E Evaluation</a>
+      <a href="/test/pages/index.html">Basic Preview</a>
+      <a href="/test/pages/render-slide.html">Single Slide</a>
+      <a href="/test/pages/export.html">Model Export</a>
+      <a href="/test/pages/url-viewer.html" class="active">URL Viewer</a>
+    </nav>
+
+    <div class="header" style="display:none"><h1>URL Viewer</h1></div>
+
+    <div class="url-bar" style="display:none">
+      <input id="url-input" type="url"
+        placeholder="Paste a .pptx URL and press Load…"
+        spellcheck="false" autocomplete="off" />
+      <span class="cache-badge" id="cache-badge">
+        <span class="cache-dot"></span>
+        <span id="cache-label">Cached</span>
+      </span>
+      <button class="ghost" id="refresh-btn" title="Clear cache and re-download" style="display:none">⟳</button>
+      <button id="load-btn">Load</button>
+    </div>
+
+    <div class="error-banner" id="error-banner"></div>
+
+    <!-- Slide stage: arrows + counter overlay the pptx-container -->
+    <div id="stage">
+      <button class="nav-arrow" id="btn-prev" disabled>&#8592;</button>
+      <div id="pptx-container">
+        <div class="empty-state"><p>加载中</p></div>
+      </div>
+      <button class="nav-arrow" id="btn-next" disabled>&#8594;</button>
+      <div id="slide-counter">1 / 1</div>
+    </div>
+
+    <script type="module">
+      import { PptxViewer, RECOMMENDED_ZIP_LIMITS } from '../../src/index.ts';
+
+      const DEFAULT_URL =
+        // 'https://qiniu2.xuandou.vip/%E7%AC%AC7%E8%AF%BE%E2%80%94%E2%80%94%E4%BC%A0%E8%AF%B4%E4%B8%AD%E7%9A%84%E5%9B%9B%E4%B8%8D%E5%83%8F%20%EF%BC%88%E6%95%99%E5%AD%A6PPT%EF%BC%89.pptx';
+        'https://qiniu2.xuandou.vip/sssssssss.pptx';
+
+      // URL Viewer is used for courseware preview; decks may embed multiple large videos.
+      // Keep XML limits strict, but allow a larger aggregate media budget so videos are playable.
+      const URL_VIEWER_ZIP_LIMITS = {
+        ...RECOMMENDED_ZIP_LIMITS,
+        maxTotalUncompressedBytes: 2 * 1024 * 1024 * 1024,
+        maxMediaBytes: 2 * 1024 * 1024 * 1024,
+        skipOversizedMedia: true,
+      };
+
+      // ── 全局动画开关 ────────────────────────────────────────────────────────
+      // 控制整份（整个 URL 的）PPTX 是否播放 PowerPoint 构建动画。
+      // true = 开启逐步动画播放；false = 关闭，直接逐页静态展示。
+      const ENABLE_ANIMATIONS = false;
+
+      const pdfjs = {
+        moduleUrl: new URL('pdfjs-dist/build/pdf.min.mjs', import.meta.url).toString(),
+        workerUrl: new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString(),
+      };
+
+      const urlInput    = document.getElementById('url-input');
+      const loadBtn     = document.getElementById('load-btn');
+      const refreshBtn  = document.getElementById('refresh-btn');
+      const container   = document.getElementById('pptx-container');
+      const errorBanner = document.getElementById('error-banner');
+      const cacheBadge  = document.getElementById('cache-badge');
+      const cacheLabel  = document.getElementById('cache-label');
+      const btnPrev     = document.getElementById('btn-prev');
+      const btnNext     = document.getElementById('btn-next');
+      const counter     = document.getElementById('slide-counter');
+
+      let viewer = null;
+      let fitRafId = null;
+
+      const params = new URLSearchParams(location.search);
+      urlInput.value = params.get('url') || DEFAULT_URL;
+
+      // ── IndexedDB cache ──────────────────────────────────────────────────
+      const DB_NAME = 'pptx-url-cache';
+      const STORE   = 'files';
+
+      function openDb() {
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = (e) => e.target.result.createObjectStore(STORE, { keyPath: 'url' });
+          req.onsuccess = (e) => resolve(e.target.result);
+          req.onerror   = (e) => reject(e.target.error);
+        });
+      }
+      async function getCached(url) {
+        try {
+          const db = await openDb();
+          return await new Promise((resolve, reject) => {
+            const req = db.transaction(STORE,'readonly').objectStore(STORE).get(url);
+            req.onsuccess = (e) => resolve(e.target.result ?? null);
+            req.onerror   = (e) => reject(e.target.error);
+          });
+        } catch { return null; }
+      }
+      async function setCached(url, buffer) {
+        try {
+          const db = await openDb();
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE,'readwrite');
+            tx.objectStore(STORE).put({ url, buffer, cachedAt: Date.now(), size: buffer.byteLength });
+            tx.oncomplete = () => resolve();
+            tx.onerror    = (e) => reject(e.target.error);
+          });
+        } catch (e) { console.warn('Cache write failed:', e); }
+      }
+      async function deleteCached(url) {
+        try {
+          const db = await openDb();
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE,'readwrite');
+            tx.objectStore(STORE).delete(url);
+            tx.oncomplete = () => resolve();
+            tx.onerror    = (e) => reject(e.target.error);
+          });
+        } catch { /* ignore */ }
+      }
+
+      // ── Helpers ──────────────────────────────────────────────────────────
+      const fmt = (b) => b < 1048576 ? (b/1024).toFixed(0)+' KB' : (b/1048576).toFixed(1)+' MB';
+      const ago = (ts) => {
+        const s = Math.floor((Date.now()-ts)/1000);
+        if (s < 60) return 'just now';
+        if (s < 3600) return Math.floor(s/60)+'m ago';
+        if (s < 86400) return Math.floor(s/3600)+'h ago';
+        return Math.floor(s/86400)+'d ago';
+      };
+
+      function showCacheBadge(entry) {
+        if (entry) {
+          cacheLabel.textContent = `Cached · ${fmt(entry.size)} · ${ago(entry.cachedAt)}`;
+          cacheBadge.classList.add('visible');
+          refreshBtn.style.display = '';
+        } else {
+          cacheBadge.classList.remove('visible');
+          refreshBtn.style.display = 'none';
+        }
+      }
+      function showError(msg) {
+        errorBanner.textContent = msg;
+        errorBanner.style.display = msg ? 'block' : 'none';
+      }
+
+      // ── Slide navigation ─────────────────────────────────────────────────
+      function updateNav() {
+        if (!viewer) { btnPrev.disabled = btnNext.disabled = true; counter.style.display='none'; return; }
+        const idx   = viewer.currentSlideIndex;
+        const total = viewer.slideCount;
+        const steps = viewer.animationStepCount;
+        const stepLabel = steps > 0
+          ? `  ·  build ${viewer.currentAnimationStep} / ${steps}`
+          : '';
+        counter.textContent = `${idx + 1} / ${total}${stepLabel}`;
+        counter.style.display = 'flex';
+        btnPrev.disabled = idx === 0;
+        btnNext.disabled = idx === total - 1 && !viewer.hasNextAnimation;
+      }
+
+      async function fitSlideToStage() {
+        if (!viewer || !viewer.slideWidth || !viewer.slideHeight) return;
+
+        const availableWidth = container.clientWidth;
+        const availableHeight = container.clientHeight;
+        if (!availableWidth || !availableHeight) return;
+
+        const widthScale = availableWidth / viewer.slideWidth;
+        const heightScale = availableHeight / viewer.slideHeight;
+        if (!widthScale || !heightScale) return;
+
+        const targetZoom = Math.min(100, (Math.min(widthScale, heightScale) / widthScale) * 100);
+        await viewer.setZoom(targetZoom);
+      }
+
+      function scheduleFitSlideToStage() {
+        if (fitRafId !== null) cancelAnimationFrame(fitRafId);
+        fitRafId = requestAnimationFrame(() => {
+          fitRafId = null;
+          void fitSlideToStage();
+        });
+      }
+
+      window.addEventListener('resize', scheduleFitSlideToStage);
+
+      // Advance: play the next build animation step if one remains, otherwise
+      // move to the next slide. This mirrors PowerPoint's click-to-advance.
+      function goNext() {
+        if (!viewer) return;
+        if (viewer.hasNextAnimation) {
+          viewer.advanceAnimation();
+          updateNav();
+          return;
+        }
+        viewer.goToSlide(viewer.currentSlideIndex + 1);
+      }
+      function goPrev() { if (viewer) viewer.goToSlide(viewer.currentSlideIndex - 1); }
+
+      btnNext.addEventListener('click', goNext);
+      btnPrev.addEventListener('click', goPrev);
+
+      // Click on the slide itself also advances builds / slides.
+      container.addEventListener('click', (e) => {
+        if (!viewer) return;
+        if (e.target.closest('a')) return; // let hyperlinks work
+        goNext();
+      });
+
+      // Keyboard ← → Space
+      document.addEventListener('keydown', (e) => {
+        if (document.activeElement === urlInput) return;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === ' ') {
+          e.preventDefault(); goNext();
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          e.preventDefault(); goPrev();
+        }
+      });
+
+      // Touch swipe (horizontal)
+      let touchStartX = 0;
+      const stage = document.getElementById('stage');
+      stage.addEventListener('touchstart', (e) => {
+        touchStartX = e.touches[0].clientX;
+      }, { passive: true });
+      stage.addEventListener('touchend', (e) => {
+        const dx = e.changedTouches[0].clientX - touchStartX;
+        if (Math.abs(dx) > 50) { dx < 0 ? goNext() : goPrev(); }
+      }, { passive: true });
+
+      // ── Streaming fetch ──────────────────────────────────────────────────
+      async function fetchWithProgress(url, onProgress) {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        const total  = Number(response.headers.get('content-length')) || 0;
+        const reader = response.body.getReader();
+        const chunks = []; let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value); received += value.length;
+          onProgress(received, total);
+        }
+        const out = new Uint8Array(received); let offset = 0;
+        for (const c of chunks) { out.set(c, offset); offset += c.length; }
+        return out.buffer;
+      }
+
+      // ── Main load ────────────────────────────────────────────────────────
+      async function loadUrl(url, forceRefresh = false) {
+        if (!url) return;
+        showError('');
+        loadBtn.disabled = true;
+        showCacheBadge(null);
+        updateNav();
+
+        let buffer;
+
+        if (!forceRefresh) {
+          const cached = await getCached(url);
+          if (cached) {
+            container.innerHTML =
+              '<div class="loading-state"><div class="spinner"></div><p>加载中</p></div>';
+            buffer = cached.buffer;
+            showCacheBadge(cached);
+          }
+        } else {
+          await deleteCached(url);
+        }
+
+        if (!buffer) {
+          container.innerHTML = `
+            <div class="loading-state">
+              <div class="spinner"></div>
+              <div class="progress-wrap">
+                <p id="phase-label" style="margin:0;font-size:13px">Downloading\u2026</p>
+                <div class="progress-track"><div class="progress-bar" id="prog-bar"></div></div>
+                <span class="progress-label" id="prog-text">0 KB</span>
+              </div>
+            </div>`;
+          const bar   = document.getElementById('prog-bar');
+          const label = document.getElementById('prog-text');
+          const phase = document.getElementById('phase-label');
+          try {
+            buffer = await fetchWithProgress(url, (received, total) => {
+              if (total) { bar.style.width = Math.min(100,(received/total)*100)+'%'; label.textContent = fmt(received)+' / '+fmt(total); }
+              else        { label.textContent = fmt(received); }
+            });
+            phase.textContent = 'Saving to cache\u2026';
+            await setCached(url, buffer);
+            showCacheBadge(await getCached(url));
+            phase.textContent = 'Rendering\u2026';
+            bar.style.width = '100%';
+          } catch (e) {
+            const hint = e instanceof TypeError && e.message.includes('fetch') ? ' (CORS may be blocking this URL)' : '';
+            showError(`Failed to load: ${e.message || e}${hint}`);
+            container.innerHTML = '<div class="empty-state"><p style="color:#e94560">Could not load the presentation</p></div>';
+            loadBtn.disabled = false;
+            return;
+          }
+        }
+
+        try {
+          if (viewer) { viewer.destroy(); viewer = null; }
+
+          viewer = await PptxViewer.open(buffer, container, {
+            renderMode: 'slide',           // ← single-slide mode
+            animations: ENABLE_ANIMATIONS, // ← play PowerPoint build animations
+            zipLimits: URL_VIEWER_ZIP_LIMITS,
+            pdfjs,
+            onSlideError: (idx, err) => console.error(`Slide ${idx+1} error:`, err),
+            onNodeError:  (id, err)  => console.warn(`Node ${id} error:`, err),
+          });
+
+          viewer.on('slidechange', updateNav);
+          updateNav();
+          await fitSlideToStage();
+
+          const next = new URL(location.href);
+          next.searchParams.set('url', url);
+          history.replaceState(null, '', next.toString());
+        } catch (e) {
+          showError(`Render failed: ${e.message || e}`);
+          container.innerHTML = '<div class="empty-state"><p style="color:#e94560">Failed to render PPTX</p></div>';
+        } finally {
+          loadBtn.disabled = false;
+        }
+      }
+
+      // ── Events ───────────────────────────────────────────────────────────
+      loadBtn.addEventListener('click',   () => loadUrl(urlInput.value.trim()));
+      refreshBtn.addEventListener('click',() => loadUrl(urlInput.value.trim(), true));
+      urlInput.addEventListener('keydown',(e) => { if (e.key === 'Enter') loadUrl(urlInput.value.trim()); });
+      urlInput.addEventListener('input',  async () => {
+        const cached = await getCached(urlInput.value.trim());
+        showCacheBadge(cached);
+      });
+
+      // Auto-load on open
+      loadUrl(params.get('url') || DEFAULT_URL);
+    </script>
+  </body>
+</html>

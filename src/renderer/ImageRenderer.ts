@@ -1,0 +1,997 @@
+/**
+ * Image renderer — converts PicNodeData into positioned HTML image/video/audio elements.
+ */
+
+import { PicNodeData } from '../model/nodes/PicNode';
+import { RenderContext } from './RenderContext';
+import { resolveMediaPath, getOrCreateBlobUrl } from '../utils/media';
+import { resolveColor, resolveFill, resolveLineStyle } from './StyleResolver';
+import { hexToRgb } from '../utils/color';
+import { parseEmfContent } from '../utils/emfParser';
+import { renderEmfVectorToCanvas } from '../utils/emfVectorRenderer';
+import { renderPdfToImage } from '../utils/pdfRenderer';
+import { emuToPx } from '../parser/units';
+import { SafeXmlNode } from '../parser/XmlParser';
+import { isAllowedExternalMediaUrl, isAllowedExternalUrl } from '../utils/urlSafety';
+
+/**
+ * Check if a file extension is an unsupported legacy format (WMF only now; EMF is handled).
+ */
+function isUnsupportedFormat(path: string): boolean {
+  const ext = path.split('.').pop()?.toLowerCase() || '';
+  return ext === 'wmf';
+}
+
+/**
+ * Check if a file path is an EMF image.
+ */
+function isEmfFormat(path: string): boolean {
+  const ext = path.split('.').pop()?.toLowerCase() || '';
+  return ext === 'emf';
+}
+
+// ---------------------------------------------------------------------------
+// Image Rendering
+// ---------------------------------------------------------------------------
+
+/**
+ * Render a picture node into an absolutely-positioned HTML element.
+ *
+ * Handles:
+ * - Standard images (png, jpg, gif, svg, bmp)
+ * - Unsupported formats (emf, wmf) with placeholder
+ * - Video elements with controls
+ * - Audio elements with controls
+ * - Crop via CSS clip-path
+ * - Rotation and flip transforms
+ */
+export function renderImage(node: PicNodeData, ctx: RenderContext): HTMLElement {
+  const wrapper = document.createElement('div');
+  wrapper.style.position = 'absolute';
+  wrapper.style.left = `${node.position.x}px`;
+  wrapper.style.top = `${node.position.y}px`;
+  wrapper.style.width = `${node.size.w}px`;
+  wrapper.style.height = `${node.size.h}px`;
+  wrapper.style.overflow = 'hidden';
+
+  // Apply transforms
+  const transforms: string[] = [];
+  if (node.rotation !== 0) {
+    transforms.push(`rotate(${node.rotation}deg)`);
+  }
+  if (node.flipH) {
+    transforms.push('scaleX(-1)');
+  }
+  if (node.flipV) {
+    transforms.push('scaleY(-1)');
+  }
+  if (transforms.length > 0) {
+    wrapper.style.transform = transforms.join(' ');
+  }
+
+  applyPictureShapeProperties(wrapper, node, ctx);
+
+  // ---- Handle video ----
+  if (node.isVideo) {
+    renderVideo(node, ctx, wrapper);
+    return wrapper;
+  }
+
+  // ---- Handle audio ----
+  if (node.isAudio) {
+    renderAudio(node, ctx, wrapper);
+    return wrapper;
+  }
+
+  // ---- Resolve image data ----
+  const embedId = node.blipEmbed;
+  let url: string | undefined;
+
+  if (embedId) {
+    const rel = ctx.slide.rels.get(embedId);
+    if (!rel) {
+      renderPlaceholder(wrapper, 'Missing image reference');
+      return wrapper;
+    }
+
+    const mediaPath = resolveMediaPath(rel.target);
+
+    // Check for unsupported formats (WMF)
+    if (isUnsupportedFormat(mediaPath)) {
+      renderUnsupportedPlaceholder(wrapper, mediaPath);
+      return wrapper;
+    }
+
+    const data = ctx.presentation.media.get(mediaPath);
+    if (!data) {
+      renderPlaceholder(wrapper, 'Image not found');
+      return wrapper;
+    }
+
+    // Handle EMF images — extract embedded PDF/bitmap content
+    if (isEmfFormat(mediaPath)) {
+      const emfData = data instanceof Uint8Array ? data : new Uint8Array(data);
+      renderEmf(emfData, node, ctx, wrapper, mediaPath);
+      return wrapper;
+    }
+
+    // Create blob URL (with caching)
+    url = getOrCreateBlobUrl(mediaPath, data, ctx.mediaUrlCache);
+  } else if (node.blipLink) {
+    url = resolveMediaUrl(node.blipLink, ctx);
+    if (!url) {
+      renderPlaceholder(wrapper, 'Image not found');
+      return wrapper;
+    }
+  } else {
+    renderPlaceholder(wrapper, 'No image data');
+    return wrapper;
+  }
+
+  // Create image element
+  const img = document.createElement('img');
+  img.src = url;
+  img.style.width = '100%';
+  img.style.height = '100%';
+  img.style.objectFit = 'fill';
+  img.style.display = 'block';
+  img.draggable = false;
+
+  // Apply crop if present.
+  // OOXML srcRect defines what portion of the source image is cropped away.
+  // The REMAINING visible region must stretch to fill the entire shape bounding box.
+  // We achieve this by scaling the <img> larger than the wrapper and offsetting it,
+  // relying on the wrapper's overflow:hidden to clip.
+  if (node.crop) {
+    const { top, right, bottom, left } = node.crop;
+    // Visible fraction of original image in each dimension
+    const visibleW = 1 - left - right;
+    const visibleH = 1 - top - bottom;
+    // Guard against degenerate crops (<=0 visible)
+    if (visibleW > 0.001 && visibleH > 0.001) {
+      // Scale image so the visible portion fills the wrapper exactly
+      const scaleX = 1 / visibleW; // e.g. if 95.4% visible → scale to ~104.8%
+      const scaleY = 1 / visibleH;
+      // Use pixel values for offset — CSS margin-top/margin-left percentages are
+      // both relative to the containing block's WIDTH (not height), which causes
+      // incorrect offsets for non-square wrappers with significant crops.
+      const wrapperW = node.size.w;
+      const wrapperH = node.size.h;
+      img.style.width = `${(scaleX * wrapperW).toFixed(4)}px`;
+      img.style.height = `${(scaleY * wrapperH).toFixed(4)}px`;
+      img.style.marginLeft = `${(-left * scaleX * wrapperW).toFixed(4)}px`;
+      img.style.marginTop = `${(-top * scaleY * wrapperH).toFixed(4)}px`;
+    }
+  }
+
+  // --- Blip effects ---
+  const blip = node.source.child('blipFill').child('blip');
+  const blipOpacity = resolveBlipOpacity(blip);
+  if (blipOpacity < 1) {
+    wrapper.style.opacity = `${Number(blipOpacity.toFixed(4))}`;
+  }
+
+  // Duotone: recolor image (dark→color1, light→color2)
+  const duotone = blip.child('duotone');
+  if (duotone.exists()) {
+    applyDuotoneFilter(duotone, ctx, img, wrapper);
+  }
+
+  // Luminance: brightness/contrast adjustment
+  const lum = blip.child('lum');
+  if (lum.exists()) {
+    applyLumEffect(lum, img);
+  }
+
+  // BiLevel: threshold to black/white
+  const biLevel = blip.child('biLevel');
+  if (biLevel.exists()) {
+    applyBiLevelEffect(biLevel, img);
+  }
+
+  wrapper.appendChild(img);
+  return wrapper;
+}
+
+function applyPictureShapeProperties(
+  wrapper: HTMLElement,
+  node: PicNodeData,
+  ctx: RenderContext,
+): void {
+  applyPictureFill(wrapper, node, ctx);
+  applyPictureOutline(wrapper, node, ctx);
+  applyPictureEffects(wrapper, node, ctx);
+  applyPictureHyperlink(wrapper, node, ctx);
+}
+
+function applyPictureFill(wrapper: HTMLElement, node: PicNodeData, ctx: RenderContext): void {
+  const spPr = node.source.child('spPr');
+  const fillCss = resolveFill(spPr, ctx);
+  if (fillCss && fillCss !== 'transparent') {
+    wrapper.style.background = fillCss;
+  }
+}
+
+function applyPictureOutline(wrapper: HTMLElement, node: PicNodeData, ctx: RenderContext): void {
+  const line = node.line;
+  if (!line?.exists() || line.child('noFill').exists()) return;
+
+  const style = resolveLineStyle(line, ctx);
+  if (style.width <= 0 || style.color === 'transparent') return;
+
+  wrapper.style.boxSizing = 'border-box';
+  wrapper.style.border = `${style.width}px ${style.dash} ${style.color}`;
+}
+
+function applyPictureEffects(wrapper: HTMLElement, node: PicNodeData, ctx: RenderContext): void {
+  const effectLst = node.source.child('spPr').child('effectLst');
+  if (!effectLst.exists()) return;
+
+  const outerShdw = effectLst.child('outerShdw');
+  if (outerShdw.exists()) {
+    applyPictureOuterShadow(wrapper, node, outerShdw, ctx);
+  }
+
+  const reflection = effectLst.child('reflection');
+  if (reflection.exists()) {
+    applyPictureReflection(wrapper, reflection);
+  }
+}
+
+function applyPictureOuterShadow(
+  wrapper: HTMLElement,
+  node: PicNodeData,
+  outerShdw: SafeXmlNode,
+  ctx: RenderContext,
+): void {
+  const dir = outerShdw.numAttr('dir') ?? 0;
+  const distPx = emuToPx(outerShdw.numAttr('dist') ?? 0);
+  const blurPx = emuToPx(outerShdw.numAttr('blurRad') ?? 0);
+  const dirDeg = dir / 60000;
+  const offsetX = distPx * Math.cos((dirDeg * Math.PI) / 180);
+  const offsetY = distPx * Math.sin((dirDeg * Math.PI) / 180);
+  const shadowColor = resolveEffectColor(outerShdw, ctx, 'rgba(0,0,0,0.4)');
+
+  const sx = outerShdw.numAttr('sx');
+  const sy = outerShdw.numAttr('sy');
+  if (sx != null && sy != null && sx > 0 && sy > 0) {
+    const scaleX = sx / 100000;
+    const scaleY = sy / 100000;
+    const spreadX = (node.size.w * (scaleX - 1)) / 2;
+    const spreadY = (node.size.h * (scaleY - 1)) / 2;
+    const spread = Math.max(0, (spreadX + spreadY) / 2);
+    wrapper.style.boxShadow = `${offsetX.toFixed(1)}px ${offsetY.toFixed(1)}px ${blurPx.toFixed(1)}px ${spread.toFixed(1)}px ${shadowColor}`;
+    return;
+  }
+
+  wrapper.style.filter = `drop-shadow(${offsetX.toFixed(1)}px ${offsetY.toFixed(1)}px ${blurPx.toFixed(1)}px ${shadowColor})`;
+}
+
+function resolveEffectColor(node: SafeXmlNode, ctx: RenderContext, fallback: string): string {
+  const { color, alpha } = resolveColor(node, ctx);
+  if (!color) return fallback;
+  const hex = color.startsWith('#') ? color : `#${color}`;
+  const { r, g, b } = hexToRgb(hex);
+  return `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+}
+
+function applyPictureReflection(wrapper: HTMLElement, reflection: SafeXmlNode): void {
+  const dist = emuToPx(reflection.numAttr('dist') ?? 0);
+  const stA = (reflection.numAttr('stA') ?? 50000) / 100000;
+  const endA = (reflection.numAttr('endA') ?? 0) / 100000;
+  const stPos = Math.max(0, Math.min(100, (reflection.numAttr('stPos') ?? 0) / 1000));
+  const endPos = Math.max(0, Math.min(100, (reflection.numAttr('endPos') ?? 100000) / 1000));
+  const mask = `linear-gradient(to bottom, rgba(255,255,255,${stA.toFixed(3)}) ${stPos.toFixed(1)}%, rgba(255,255,255,${endA.toFixed(3)}) ${endPos.toFixed(1)}%)`;
+  const reflectValue = `below ${dist.toFixed(1)}px ${mask}`;
+  wrapper.style.setProperty('-webkit-box-reflect', reflectValue);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (wrapper.style as any).webkitBoxReflect = reflectValue;
+}
+
+function applyPictureHyperlink(wrapper: HTMLElement, node: PicNodeData, ctx: RenderContext): void {
+  if (!node.hlinkClick || !ctx.onNavigate) return;
+
+  const { action, rId } = node.hlinkClick;
+  if (action === 'ppaction://hlinksldjump' && rId) {
+    const rel = ctx.slide.rels.get(rId);
+    const match = rel?.target.match(/slide(\d+)\.xml/);
+    if (!match) return;
+
+    const slideIndex = parseInt(match[1], 10) - 1;
+    wrapper.style.cursor = 'pointer';
+    wrapper.title = node.hlinkClick.tooltip || `Go to slide ${slideIndex + 1}`;
+    wrapper.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ctx.onNavigate!({ slideIndex });
+    });
+    return;
+  }
+
+  if (!rId) return;
+  const rel = ctx.slide.rels.get(rId);
+  if (!rel || rel.targetMode !== 'External' || !isAllowedExternalUrl(rel.target)) return;
+
+  wrapper.style.cursor = 'pointer';
+  wrapper.title = node.hlinkClick.tooltip || rel.target;
+  wrapper.addEventListener('click', (e) => {
+    e.stopPropagation();
+    ctx.onNavigate!({ url: rel.target });
+  });
+}
+
+/**
+ * Resolve overall image opacity from OOXML blip alpha modifiers.
+ *
+ * Supported today:
+ * - alphaModFix amt="N"
+ * - alphaMod val="N"
+ * - alphaOff val="N"
+ */
+function resolveBlipOpacity(blip: SafeXmlNode): number {
+  let alpha = 1;
+
+  const alphaModFix = blip.child('alphaModFix');
+  if (alphaModFix.exists()) {
+    alpha *= (alphaModFix.numAttr('amt') ?? 100000) / 100000;
+  }
+
+  const alphaMod = blip.child('alphaMod');
+  if (alphaMod.exists()) {
+    alpha *= (alphaMod.numAttr('val') ?? 100000) / 100000;
+  }
+
+  const alphaOff = blip.child('alphaOff');
+  if (alphaOff.exists()) {
+    alpha += (alphaOff.numAttr('val') ?? 0) / 100000;
+  }
+
+  return Math.max(0, Math.min(1, alpha));
+}
+
+/**
+ * Render a video element inside the wrapper.
+ */
+function renderVideo(node: PicNodeData, ctx: RenderContext, wrapper: HTMLElement): void {
+  // Try to get video URL from mediaRId
+  const videoUrl = resolveMediaUrl(node.mediaRId, ctx);
+
+  // Also try to show poster image from blipEmbed
+  let posterUrl: string | undefined;
+  if (node.blipEmbed) {
+    const rel = ctx.slide.rels.get(node.blipEmbed);
+    if (rel) {
+      const mediaPath = resolveMediaPath(rel.target);
+      const data = ctx.presentation.media.get(mediaPath);
+      if (data && !isUnsupportedFormat(mediaPath)) {
+        posterUrl = getOrCreateBlobUrl(mediaPath, data, ctx.mediaUrlCache);
+      }
+    }
+  }
+
+  if (videoUrl) {
+    const video = document.createElement('video');
+    video.src = videoUrl;
+    video.preload = 'none';
+    video.controls = true;
+    video.style.width = '100%';
+    video.style.height = '100%';
+    video.style.objectFit = 'contain';
+    video.style.backgroundColor = '#000';
+    if (posterUrl) {
+      video.poster = posterUrl;
+    }
+    wrapper.appendChild(video);
+  } else if (posterUrl) {
+    // No video data available — show poster with play overlay
+    const img = document.createElement('img');
+    img.src = posterUrl;
+    img.style.width = '100%';
+    img.style.height = '100%';
+    img.style.objectFit = 'fill';
+    wrapper.appendChild(img);
+
+    const overlay = document.createElement('div');
+    overlay.style.position = 'absolute';
+    overlay.style.inset = '0';
+    overlay.style.display = 'flex';
+    overlay.style.alignItems = 'center';
+    overlay.style.justifyContent = 'center';
+    overlay.style.backgroundColor = 'rgba(0,0,0,0.3)';
+    overlay.style.color = '#fff';
+    overlay.style.fontSize = '24px';
+    overlay.textContent = '\u25B6'; // play symbol
+    wrapper.appendChild(overlay);
+  } else {
+    renderPlaceholder(wrapper, 'Video');
+  }
+}
+
+/**
+ * Render an audio element inside the wrapper.
+ */
+function renderAudio(node: PicNodeData, ctx: RenderContext, wrapper: HTMLElement): void {
+  const audioUrl = resolveMediaUrl(node.mediaRId, ctx);
+
+  if (audioUrl) {
+    const audio = document.createElement('audio');
+    audio.src = audioUrl;
+    audio.preload = 'metadata';
+    audio.controls = false;
+    audio.style.display = 'none';
+    wrapper.appendChild(audio);
+
+    const posterUrl = resolvePosterUrl(node, ctx);
+    wrapper.appendChild(createAudioPlayer(audio, posterUrl, node.size));
+  } else {
+    renderPlaceholder(wrapper, 'Audio');
+  }
+}
+
+function resolvePosterUrl(node: PicNodeData, ctx: RenderContext): string | undefined {
+  if (!node.blipEmbed) return undefined;
+
+  const rel = ctx.slide.rels.get(node.blipEmbed);
+  if (!rel) return undefined;
+
+  const mediaPath = resolveMediaPath(rel.target);
+  const data = ctx.presentation.media.get(mediaPath);
+  if (!data || isUnsupportedFormat(mediaPath)) return undefined;
+
+  return getOrCreateBlobUrl(mediaPath, data, ctx.mediaUrlCache);
+}
+
+function createAudioPlayer(
+  audio: HTMLAudioElement,
+  posterUrl: string | undefined,
+  size: PicNodeData['size'],
+): HTMLElement {
+  const isCompact = size.w < 160 || size.h < 92;
+  const player = document.createElement('div');
+  player.dataset.pptxAudioPlayer = 'true';
+  player.style.position = 'absolute';
+  player.style.inset = '0';
+  player.style.display = 'flex';
+  player.style.flexDirection = 'column';
+  player.style.justifyContent = 'flex-end';
+  player.style.overflow = 'hidden';
+  player.style.borderRadius = '12px';
+  player.style.background =
+    'linear-gradient(135deg, rgba(255,247,237,.96), rgba(255,214,186,.94))';
+  player.style.boxShadow = '0 16px 38px rgba(51,25,11,.22)';
+
+  if (posterUrl) {
+    const img = document.createElement('img');
+    img.src = posterUrl;
+    img.style.position = 'absolute';
+    img.style.inset = '0';
+    img.style.width = '100%';
+    img.style.height = '100%';
+    img.style.objectFit = 'cover';
+    img.style.filter = 'saturate(1.05)';
+    img.draggable = false;
+    player.appendChild(img);
+  }
+
+  const controls = document.createElement('div');
+  controls.style.position = 'relative';
+  controls.style.display = 'grid';
+  controls.style.gridTemplateColumns = isCompact ? '1fr' : '42px 1fr auto';
+  controls.style.alignItems = 'center';
+  controls.style.justifyItems = isCompact ? 'center' : 'stretch';
+  controls.style.gap = '10px';
+  controls.style.padding = isCompact ? '6px' : '12px';
+  controls.style.color = '#fff';
+  controls.style.fontFamily = 'inherit';
+  controls.style.background = 'transparent';
+
+  const playButton = document.createElement('button');
+  playButton.type = 'button';
+  playButton.dataset.pptxAudioPlay = 'true';
+  playButton.setAttribute('aria-label', 'Play audio');
+  playButton.textContent = '\u25B6';
+  playButton.style.width = '42px';
+  playButton.style.height = '42px';
+  playButton.style.border = '0';
+  playButton.style.borderRadius = '999px';
+  playButton.style.background = 'linear-gradient(135deg, #ff8a3d, #ff4d2e)';
+  playButton.style.color = '#fff';
+  playButton.style.fontSize = '16px';
+  playButton.style.fontWeight = '700';
+  playButton.style.cursor = 'pointer';
+  playButton.style.boxShadow = '0 8px 18px rgba(255,87,34,.35)';
+
+  const progressWrap = document.createElement('div');
+  progressWrap.style.display = 'flex';
+  progressWrap.style.flexDirection = 'column';
+  progressWrap.style.gap = '6px';
+  progressWrap.style.minWidth = '0';
+
+  const title = document.createElement('div');
+  title.textContent = '音频讲解';
+  title.style.fontSize = '13px';
+  title.style.fontWeight = '700';
+  title.style.textShadow = '0 1px 2px rgba(0,0,0,.3)';
+
+  const progress = document.createElement('input');
+  progress.type = 'range';
+  progress.min = '0';
+  progress.max = '100';
+  progress.value = '0';
+  progress.step = '0.1';
+  progress.dataset.pptxAudioProgress = 'true';
+  progress.style.width = '100%';
+  progress.style.accentColor = '#ff7a2f';
+  progress.style.cursor = 'pointer';
+  if (isCompact) {
+    progress.style.display = 'none';
+  }
+
+  const time = document.createElement('div');
+  time.style.fontSize = '11px';
+  time.style.fontWeight = '600';
+  time.style.fontVariantNumeric = 'tabular-nums';
+  time.style.textShadow = '0 1px 2px rgba(0,0,0,.3)';
+  time.textContent = '0:00 / 0:00';
+  if (isCompact) {
+    title.style.display = 'none';
+    time.style.display = 'none';
+  }
+
+  progressWrap.append(title, progress);
+  controls.append(playButton, progressWrap, time);
+  player.appendChild(controls);
+
+  const sync = () => {
+    const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    progress.value = duration > 0 ? String((current / duration) * 100) : '0';
+    time.textContent = `${formatMediaTime(current)} / ${formatMediaTime(duration)}`;
+  };
+
+  const syncPlaying = () => {
+    const isPlaying = !audio.paused && !audio.ended;
+    playButton.textContent = isPlaying ? '\u275A\u275A' : '\u25B6';
+    playButton.setAttribute('aria-label', isPlaying ? 'Pause audio' : 'Play audio');
+  };
+
+  playButton.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (audio.paused || audio.ended) {
+      void audio.play().catch(() => {
+        syncPlaying();
+      });
+    } else {
+      audio.pause();
+    }
+    syncPlaying();
+  });
+
+  progress.addEventListener('input', (event) => {
+    event.stopPropagation();
+    const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+    if (duration > 0) {
+      audio.currentTime = (Number(progress.value) / 100) * duration;
+    }
+  });
+
+  audio.addEventListener('loadedmetadata', sync);
+  audio.addEventListener('timeupdate', sync);
+  audio.addEventListener('play', syncPlaying);
+  audio.addEventListener('pause', syncPlaying);
+  audio.addEventListener('ended', () => {
+    sync();
+    syncPlaying();
+  });
+
+  return player;
+}
+
+function formatMediaTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+
+  const totalSeconds = Math.floor(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainingSeconds = totalSeconds % 60;
+  return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`;
+}
+
+/**
+ * Resolve a media URL from a relationship ID.
+ */
+function resolveMediaUrl(rId: string | undefined, ctx: RenderContext): string | undefined {
+  if (!rId) return undefined;
+
+  const rel = ctx.slide.rels.get(rId);
+  if (!rel) return undefined;
+
+  // Check if target is an external URL
+  if (rel.targetMode === 'External' && isAllowedExternalMediaUrl(rel.target)) {
+    return rel.target;
+  }
+
+  // Resolve from embedded media
+  const mediaPath = resolveMediaPath(rel.target);
+  const data = ctx.presentation.media.get(mediaPath);
+  if (!data) return undefined;
+
+  return getOrCreateBlobUrl(mediaPath, data, ctx.mediaUrlCache);
+}
+
+/**
+ * Render a placeholder div for missing or error content.
+ */
+function renderPlaceholder(wrapper: HTMLElement, message: string): void {
+  const placeholder = document.createElement('div');
+  placeholder.style.width = '100%';
+  placeholder.style.height = '100%';
+  placeholder.style.display = 'flex';
+  placeholder.style.alignItems = 'center';
+  placeholder.style.justifyContent = 'center';
+  placeholder.style.backgroundColor = '#f0f0f0';
+  placeholder.style.color = '#888';
+  placeholder.style.fontSize = '12px';
+  placeholder.style.border = '1px dashed #ccc';
+  placeholder.textContent = message;
+  wrapper.appendChild(placeholder);
+}
+
+/**
+ * Render a placeholder for unsupported image formats (WMF).
+ */
+function renderUnsupportedPlaceholder(wrapper: HTMLElement, path: string): void {
+  const ext = path.split('.').pop()?.toUpperCase() || 'Unknown';
+  const placeholder = document.createElement('div');
+  placeholder.style.width = '100%';
+  placeholder.style.height = '100%';
+  placeholder.style.display = 'flex';
+  placeholder.style.flexDirection = 'column';
+  placeholder.style.alignItems = 'center';
+  placeholder.style.justifyContent = 'center';
+  placeholder.style.backgroundColor = '#f5f5f5';
+  placeholder.style.color = '#999';
+  placeholder.style.fontSize = '11px';
+  placeholder.style.border = '1px dashed #ddd';
+
+  const icon = document.createElement('div');
+  icon.style.fontSize = '24px';
+  icon.style.marginBottom = '4px';
+  icon.textContent = '\uD83D\uDDBC'; // framed picture emoji
+
+  const label = document.createElement('div');
+  label.textContent = `Unsupported format: ${ext}`;
+
+  placeholder.appendChild(icon);
+  placeholder.appendChild(label);
+  wrapper.appendChild(placeholder);
+}
+
+// ---------------------------------------------------------------------------
+// EMF Rendering
+// ---------------------------------------------------------------------------
+
+/**
+ * Render EMF content by extracting embedded PDF or bitmap data.
+ */
+function renderEmf(
+  data: Uint8Array,
+  node: PicNodeData,
+  ctx: RenderContext,
+  wrapper: HTMLElement,
+  mediaPath: string,
+): void {
+  const content = parseEmfContent(data);
+
+  switch (content.type) {
+    case 'pdf':
+      renderEmfPdf(content.data, wrapper, node, ctx, mediaPath);
+      break;
+    case 'bitmap':
+      renderEmfBitmap(content.imageData, wrapper, ctx, mediaPath);
+      break;
+    case 'empty':
+      // Render nothing — transparent placeholder
+      break;
+    case 'unsupported':
+      // No embedded PDF/bitmap — attempt to interpret the EMF as vector GDI drawing
+      // records (common in hand-drawn templates) before giving up with a placeholder.
+      renderEmfVector(data, node, ctx, wrapper, mediaPath);
+      break;
+  }
+}
+
+/**
+ * Render an EMF that contains vector GDI drawing records (paths, polygons, beziers)
+ * by rasterising it to a canvas. Falls back to the unsupported placeholder when the
+ * file has no interpretable drawing content.
+ */
+function renderEmfVector(
+  data: Uint8Array,
+  node: PicNodeData,
+  ctx: RenderContext,
+  wrapper: HTMLElement,
+  mediaPath: string,
+): void {
+  const cacheKey = `${mediaPath}:emf-vector`;
+  const cached = ctx.mediaUrlCache.get(cacheKey);
+  if (cached) {
+    wrapper.appendChild(createFillImage(cached));
+    return;
+  }
+
+  const canvas = renderEmfVectorToCanvas(data, {
+    targetWidth: node.size.w,
+    targetHeight: node.size.h,
+  });
+  if (!canvas) {
+    renderUnsupportedPlaceholder(wrapper, mediaPath);
+    return;
+  }
+
+  const task = new Promise<void>((resolve) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        ctx.mediaUrlCache.set(cacheKey, url);
+        wrapper.appendChild(createFillImage(url));
+      } else {
+        renderUnsupportedPlaceholder(wrapper, mediaPath);
+      }
+      resolve();
+    }, 'image/png');
+  });
+  ctx.asyncTasks?.push(task);
+}
+
+/**
+ * Render an embedded PDF from EMF using pdfjs-dist.
+ * Populates the wrapper asynchronously — the wrapper is returned immediately.
+ */
+function renderEmfPdf(
+  pdfData: Uint8Array,
+  wrapper: HTMLElement,
+  node: PicNodeData,
+  ctx: RenderContext,
+  mediaPath: string,
+): void {
+  const cacheKey = `${mediaPath}:emf-pdf`;
+  const cached = ctx.mediaUrlCache.get(cacheKey);
+  if (cached) {
+    wrapper.appendChild(createFillImage(cached));
+    return;
+  }
+
+  const task = renderPdfToImage(pdfData, node.size.w, node.size.h, ctx.pdfjs)
+    .then((url) => {
+      if (url) {
+        ctx.mediaUrlCache.set(cacheKey, url);
+        wrapper.appendChild(createFillImage(url));
+      }
+    })
+    .catch(() => {
+      // PDF rendering failed — leave wrapper empty (transparent)
+    });
+  ctx.asyncTasks?.push(task);
+}
+
+/**
+ * Render an embedded DIB bitmap from EMF.
+ */
+function renderEmfBitmap(
+  imageData: ImageData,
+  wrapper: HTMLElement,
+  ctx: RenderContext,
+  mediaPath: string,
+): void {
+  const cacheKey = `${mediaPath}:emf-bitmap`;
+  const cached = ctx.mediaUrlCache.get(cacheKey);
+  if (cached) {
+    wrapper.appendChild(createFillImage(cached));
+    return;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = imageData.width;
+  canvas.height = imageData.height;
+  const canvasCtx = canvas.getContext('2d');
+  if (!canvasCtx) return;
+
+  canvasCtx.putImageData(imageData, 0, 0);
+  const task = new Promise<void>((resolve) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        ctx.mediaUrlCache.set(cacheKey, url);
+        wrapper.appendChild(createFillImage(url));
+      }
+      resolve();
+    }, 'image/png');
+  });
+  ctx.asyncTasks?.push(task);
+}
+
+/**
+ * Create an <img> element that fills its container.
+ */
+function createFillImage(url: string): HTMLImageElement {
+  const img = document.createElement('img');
+  img.src = url;
+  img.style.width = '100%';
+  img.style.height = '100%';
+  img.style.objectFit = 'fill';
+  img.style.display = 'block';
+  img.draggable = false;
+  return img;
+}
+
+// ---------------------------------------------------------------------------
+// Duotone Effect
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply a duotone effect to an image via canvas pixel manipulation.
+ *
+ * OOXML `<a:duotone>` contains two color children (dark and light).
+ * The image is converted to grayscale, then black→color1, white→color2.
+ */
+function applyDuotoneFilter(
+  duotone: SafeXmlNode,
+  ctx: RenderContext,
+  img: HTMLImageElement,
+  _wrapper: HTMLElement,
+): void {
+  // Extract the two colors (first = dark, second = light)
+  const colorChildren = duotone.allChildren();
+  if (colorChildren.length < 2) return;
+
+  const { color: c1 } = resolveColor(colorChildren[0], ctx);
+  const { color: c2 } = resolveColor(colorChildren[1], ctx);
+  if (!c1 || !c2) return;
+
+  const hex1 = c1.startsWith('#') ? c1 : `#${c1}`;
+  const hex2 = c2.startsWith('#') ? c2 : `#${c2}`;
+  const rgb1 = hexToRgb(hex1);
+  const rgb2 = hexToRgb(hex2);
+
+  // After the image loads, redraw it through a canvas with duotone applied
+  const apply = () => {
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const c = canvas.getContext('2d');
+    if (!c) return;
+
+    c.drawImage(img, 0, 0);
+    const imageData = c.getImageData(0, 0, w, h);
+    const data = imageData.data;
+
+    for (let i = 0; i < data.length; i += 4) {
+      // Convert to grayscale using luminance weights
+      const gray = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      // Linearly interpolate between color1 (dark) and color2 (light)
+      data[i] = Math.round(rgb1.r + (rgb2.r - rgb1.r) * gray);
+      data[i + 1] = Math.round(rgb1.g + (rgb2.g - rgb1.g) * gray);
+      data[i + 2] = Math.round(rgb1.b + (rgb2.b - rgb1.b) * gray);
+      // Alpha channel (data[i+3]) is preserved
+    }
+
+    c.putImageData(imageData, 0, 0);
+    img.src = canvas.toDataURL();
+  };
+
+  if (img.complete && img.naturalWidth) {
+    apply();
+  } else {
+    img.addEventListener('load', apply, { once: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Luminance Effect
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply a luminance (brightness/contrast) effect to an image.
+ *
+ * OOXML `<a:lum>` supports `bright` (additive brightness offset, 0–100000 = 0–100%)
+ * and `contrast` (multiplicative contrast, -100000 to 100000).
+ * e.g. bright="100000" makes the entire image white (preserving alpha).
+ */
+function applyLumEffect(lum: SafeXmlNode, img: HTMLImageElement): void {
+  const bright = (lum.numAttr('bright') ?? 0) / 100000; // 0–1
+  const contrast = (lum.numAttr('contrast') ?? 0) / 100000; // -1 to 1
+
+  if (bright === 0 && contrast === 0) return;
+
+  const apply = () => {
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const c = canvas.getContext('2d');
+    if (!c) return;
+
+    c.drawImage(img, 0, 0);
+    const imageData = c.getImageData(0, 0, w, h);
+    const data = imageData.data;
+
+    for (let i = 0; i < data.length; i += 4) {
+      for (let ch = 0; ch < 3; ch++) {
+        // Normalize to 0–1
+        let v = data[i + ch] / 255;
+        // Apply contrast (expand/compress around 0.5)
+        if (contrast !== 0) {
+          v = 0.5 + (v - 0.5) * (1 + contrast);
+        }
+        // Apply additive brightness offset
+        v += bright;
+        data[i + ch] = Math.round(Math.max(0, Math.min(255, v * 255)));
+      }
+      // Alpha preserved
+    }
+
+    c.putImageData(imageData, 0, 0);
+    img.src = canvas.toDataURL();
+  };
+
+  if (img.complete && img.naturalWidth) {
+    apply();
+  } else {
+    img.addEventListener('load', apply, { once: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BiLevel Effect
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply a bi-level (threshold) effect to an image.
+ *
+ * OOXML `<a:biLevel thresh="25000">` converts the image to black and white.
+ * Each pixel's luminance is compared to the threshold (0–100000 = 0–100%).
+ * Pixels above become white, pixels below become black. Alpha is preserved.
+ */
+function applyBiLevelEffect(biLevel: SafeXmlNode, img: HTMLImageElement): void {
+  const thresh = (biLevel.numAttr('thresh') ?? 50000) / 100000; // 0–1
+
+  const apply = () => {
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const c = canvas.getContext('2d');
+    if (!c) return;
+
+    c.drawImage(img, 0, 0);
+    const imageData = c.getImageData(0, 0, w, h);
+    const data = imageData.data;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+      const val = gray >= thresh ? 255 : 0;
+      data[i] = val;
+      data[i + 1] = val;
+      data[i + 2] = val;
+      // Alpha preserved
+    }
+
+    c.putImageData(imageData, 0, 0);
+    img.src = canvas.toDataURL();
+  };
+
+  if (img.complete && img.naturalWidth) {
+    apply();
+  } else {
+    img.addEventListener('load', apply, { once: true });
+  }
+}

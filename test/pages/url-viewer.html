@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PPTX URL Viewer</title>
+  </head>
+  <body>
+    <script>
+      const next = new URL('/url-viewer', location.origin);
+      const url = new URLSearchParams(location.search).get('url');
+      if (url) next.searchParams.set('url', url);
+      location.replace(next.toString());
+    </script>
+    <p>Redirecting to <a href="/url-viewer">URL Viewer</a>...</p>
+  </body>
+</html>
